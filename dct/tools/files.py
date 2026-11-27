@@ -235,6 +235,36 @@ def write_file(path: str, content: str, backup: bool = True) -> FileResult:
         return FileResult(ok=False, path=_safe_path(path), message=str(e))
 
 
+def _fuzzy_replace_once(content: str, old: str, new: str) -> str | None:
+    """Fallback matcher: strip trailing whitespace per line and replace if unique."""
+    c_lines = content.splitlines(keepends=True)
+    o_lines = old.splitlines()
+    if not o_lines or len(o_lines) > len(c_lines):
+        return None
+    o_norm = [line.rstrip() for line in o_lines]
+    c_norm = [line.rstrip("\r\n").rstrip() for line in c_lines]
+    matches = [
+        i
+        for i in range(len(c_norm) - len(o_norm) + 1)
+        if c_norm[i : i + len(o_norm)] == o_norm
+    ]
+    if len(matches) != 1:
+        return None
+    idx = matches[0]
+    line_ending = "\r\n" if c_lines[idx].endswith("\r\n") else "\n"
+    trailing_nl = c_lines[idx + len(o_norm) - 1].endswith(("\n", "\r"))
+    replacement = new.replace("\r\n", "\n").replace("\n", line_ending)
+    if trailing_nl and replacement and not replacement.endswith(line_ending):
+        replacement += line_ending
+    elif trailing_nl and replacement == "":
+        pass
+    return (
+        "".join(c_lines[:idx])
+        + replacement
+        + "".join(c_lines[idx + len(o_norm) :])
+    )
+
+
 def patch_file(path: str, old: str, new: str) -> FileResult:
     """Replace `old` with `new` in file. Refuses ambiguous patches."""
     try:
@@ -244,10 +274,15 @@ def patch_file(path: str, old: str, new: str) -> FileResult:
         content = p.read_text(encoding="utf-8", errors="replace")
         count = content.count(old)
         if count == 0:
-            return FileResult(
-                ok=False, path=str(p), message="patch target not found in file"
-            )
-        if count > 1:
+            fuzzy_content = _fuzzy_replace_once(content, old, new)
+            if fuzzy_content is None:
+                return FileResult(
+                    ok=False,
+                    path=str(p),
+                    message="patch target not found in file",
+                )
+            new_content = fuzzy_content
+        elif count > 1:
             first_line = content[: content.index(old)].count("\n") + 1
             return FileResult(
                 ok=False,
@@ -258,7 +293,8 @@ def patch_file(path: str, old: str, new: str) -> FileResult:
                     "context in `old` so the patch target is unique."
                 ),
             )
-        new_content = content.replace(old, new, 1)
+        else:
+            new_content = content.replace(old, new, 1)
 
         # Auto-Linter: prevent writing broken python syntax
         if p.suffix == ".py":

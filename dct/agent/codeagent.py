@@ -44,6 +44,10 @@ Tool call format the model is instructed to use:
 """
 
 from __future__ import annotations
+import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from itertools import count
@@ -94,10 +98,10 @@ BG_CLEANUP_TTL = 300
 BG_LOG_MAX_CHARS = 10000
 
 
-def _run_auto_linter(path: str) -> str:
-    import subprocess
-    import os
+DEFAULT_MAX_TOOL_RESULT_CHARS = 30000
 
+
+def _run_auto_linter(path: str) -> str:
     if not os.path.exists(path):
         return ""
     ext = os.path.splitext(path)[1].lower()
@@ -105,32 +109,32 @@ def _run_auto_linter(path: str) -> str:
     if ext == ".py":
         try:
             subprocess.run(
-                ["python3", "-m", "py_compile", path],
+                [sys.executable, "-m", "py_compile", path],
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=15,
             )
         except subprocess.CalledProcessError as e:
             errors.append(f"SyntaxError:\n{e.stderr.strip()}")
             return "\n".join(errors)
-        try:
-            res = subprocess.run(
-                ["ruff", "check", path], capture_output=True, text=True
-            )
-            if res.returncode != 0:
-                errors.append(
-                    f"Ruff Lint Errors:\n{res.stdout.strip() or res.stderr.strip()}"
+        except subprocess.TimeoutExpired:
+            errors.append("SyntaxError: py_compile timed out")
+            return "\n".join(errors)
+        for cmd, label in (
+            (["ruff", "check", path], "Ruff Lint Errors"),
+            (["flake8", path], "Flake8 Lint Errors"),
+        ):
+            try:
+                res = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=15
                 )
-        except FileNotFoundError:
-            pass
-        try:
-            res = subprocess.run(["flake8", path], capture_output=True, text=True)
-            if res.returncode != 0:
-                errors.append(
-                    f"Flake8 Lint Errors:\n{res.stdout.strip() or res.stderr.strip()}"
-                )
-        except FileNotFoundError:
-            pass
+                if res.returncode != 0:
+                    errors.append(
+                        f"{label}:\n{res.stdout.strip() or res.stderr.strip()}"
+                    )
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                pass
     return "\n".join(errors) if errors else ""
 
 
@@ -234,11 +238,10 @@ Current Mode: {mode}
     if use_native:
         prompt += """
 [AVAILABLE TOOLS]
-You have access to the following tools via Native Tool Calling (e.g. `dct_tool`).
-Pass the `tool_name` parameter and provide arguments in `kwargs`:
+You have access to tools via Native JSON Function Calling. Call core tools directly by name using their JSON schemas (e.g. `read_file`, `patch_file`, `run_bash`, `DONE`). For specialized tools without a top-level schema, call `dct_tool` with `tool_name` and `kwargs`:
 - run_python(code: str, background: bool) — execute Python 3 code
 - run_bash(code: str, background: bool) — execute bash script
-- run_shell(command: str, background: bool) — run a shell command
+- run_shell(code: str, background: bool) — run a shell command
 - read_file(path: str, start_line: int, end_line: int, tail: int) — read a file
 - read_image(path: str) — read an image file for vision models
 - write_file(path: str, code: str) — write/create a file
@@ -472,6 +475,132 @@ Apply the following additional instructions while still obeying all tool and saf
     return prompt
 
 
+class FunctionCallsFilter:
+    """Stream filter that strips <function_calls>...</function_calls> blocks."""
+
+    def __init__(self, callback: Callable[[str], None]):
+        self.callback = callback
+        self.buffer = ""
+        self.in_block = False
+        self.start_tag = "<function_calls>"
+        self.end_tag = "</function_calls>"
+
+    def push(self, text: str) -> None:
+        self.buffer += text
+        while self.buffer:
+            if not self.in_block:
+                idx = self.buffer.find(self.start_tag)
+                if idx == -1:
+                    for i in range(1, len(self.start_tag)):
+                        if self.buffer.endswith(
+                            self.start_tag[:i]
+                        ) and self.start_tag.startswith(self.buffer[-i:]):
+                            safe_len = len(self.buffer) - i
+                            if safe_len > 0:
+                                self.callback(self.buffer[:safe_len])
+                                self.buffer = self.buffer[safe_len:]
+                            return
+                    self.callback(self.buffer)
+                    self.buffer = ""
+                else:
+                    self.callback(self.buffer[:idx])
+                    self.buffer = self.buffer[idx + len(self.start_tag) :]
+                    self.in_block = True
+            else:
+                idx = self.buffer.find(self.end_tag)
+                if idx == -1:
+                    for i in range(1, len(self.end_tag)):
+                        if self.buffer.endswith(
+                            self.end_tag[:i]
+                        ) and self.end_tag.startswith(self.buffer[-i:]):
+                            self.buffer = self.buffer[-i:]
+                            return
+                    self.buffer = ""
+                else:
+                    self.buffer = self.buffer[idx + len(self.end_tag) :]
+                    self.in_block = False
+
+    def flush(self) -> None:
+        if self.buffer and not self.in_block:
+            self.callback(self.buffer)
+            self.buffer = ""
+
+
+def _as_bool(val) -> bool:
+    """Coerce XML string ('true'/'false') or JSON bool to bool."""
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() == "true"
+
+
+def _msg_char_len(msg: dict) -> int:
+    """Estimate character length of a message including native tool_calls."""
+    total = len(msg.get("content") or "")
+    tool_calls = msg.get("tool_calls")
+    if tool_calls:
+        try:
+            total += len(json.dumps(tool_calls))
+        except (TypeError, ValueError):
+            total += len(str(tool_calls))
+    return total
+
+
+def _truncate_tool_result(
+    result: str, max_chars: int | None = None
+) -> str:
+    """Cap oversized tool outputs while preserving head (40%) and tail (60%)."""
+    if max_chars is None:
+        from dct.core.config import Config
+
+        max_chars = Config().get(
+            "max_tool_result_chars", DEFAULT_MAX_TOOL_RESULT_CHARS
+        )
+    if not max_chars or max_chars <= 0 or len(result) <= max_chars:
+        return result
+    head_len = int(max_chars * 0.4)
+    tail_len = max_chars - head_len
+    dropped = len(result) - head_len - tail_len
+    return (
+        f"{result[:head_len]}\n\n"
+        f"... [truncated {dropped} chars of output; use read_file with "
+        f"start_line/end_line or narrower commands for details] ...\n\n"
+        f"{result[-tail_len:]}"
+    )
+
+
+def _detect_loop(
+    call_history: list[tuple[str, str]], tool_name: str
+) -> str | None:
+    """Detect repetitive or alternating tool call loops and return a warning."""
+    n = len(call_history)
+    if n >= 5 and len(set(call_history[-5:])) == 1:
+        return (
+            "[AGENT INTERVENTION: STUCK IN LOOP] You have executed the exact "
+            f"same call for tool '{tool_name}' 5 times in a row with no "
+            "progress. STOP repeating this call immediately. Either try a "
+            "completely different approach, call ask_user, or call DONE."
+        )
+    if n >= 3 and call_history[-1] == call_history[-2] == call_history[-3]:
+        return (
+            "[AGENT INTERVENTION: REPETITIVE LOOP DETECTED] You have executed "
+            f"the exact same call for tool '{tool_name}' 3 times in a row "
+            "without progress. Please analyze previous errors, change your "
+            "parameters/strategy, or ask the user for guidance."
+        )
+    if (
+        n >= 4
+        and call_history[-1] == call_history[-3]
+        and call_history[-2] == call_history[-4]
+        and call_history[-1] != call_history[-2]
+    ):
+        return (
+            "[AGENT INTERVENTION: ALTERNATING LOOP DETECTED] You are "
+            "alternating between the same two tool calls without progress. "
+            "Break the cycle by changing your strategy or asking the user."
+        )
+    return None
+
+
 class CodeAgent:
     """
     Agentic loop around a streaming Ollama model.
@@ -488,6 +617,8 @@ class CodeAgent:
         on_tool: Callable[[str, str], None] | None = None,
         on_result: Callable[[str, str], None] | None = None,
         max_turns: int = MAX_AGENT_TURNS,
+        cancel_event: threading.Event | None = None,
+        get_steering_messages: Callable[[], list[dict]] | None = None,
     ):
         self.server = server
         self.model = model
@@ -497,6 +628,8 @@ class CodeAgent:
         self.on_tool = on_tool
         self.on_result = on_result
         self.max_turns = max_turns
+        self.cancel_event = cancel_event
+        self.get_steering_messages = get_steering_messages
 
     def _execute_tool(self, call: dict) -> str:
         """Dispatch a tool call, converting unexpected exceptions into
@@ -850,7 +983,7 @@ class CodeAgent:
             sub_model = call.get("model") or self.model
             sub_system = call.get("system_prompt") or ""
             sub_skill = call.get("skill") or ""
-            is_bg = (call.get("background") or "").strip().lower() == "true"
+            is_bg = _as_bool(call.get("background"))
 
             if sub_skill:
                 from dct.core.config import Config
@@ -1222,11 +1355,11 @@ class CodeAgent:
             lang = (
                 "python" if "python" in tool else "bash" if "bash" in tool else "shell"
             )
-            code = call.get("code") or ""
+            code = call.get("code") or call.get("command") or ""
             if not code:
-                return "[TOOL ERROR] No code provided. You must wrap your code/script inside <code>...</code> tags."
+                return "[TOOL ERROR] No code provided. Provide `code` (or <code>...</code>)."
 
-            is_bg = (call.get("background") or "").strip().lower() == "true"
+            is_bg = _as_bool(call.get("background"))
             if is_bg:
                 _cleanup_background_state()
                 import subprocess
@@ -1404,7 +1537,7 @@ class CodeAgent:
                 if os.path.abspath(path) != plan_file:
                     return f"[TOOL ERROR] In PLAN mode, you may only modify the designated plan file: {plan_file}"
 
-            content = call.get("code") or ""
+            content = call.get("code") or call.get("content") or ""
             write_res = write_file(path, content)
             if not write_res.ok:
                 return f"[TOOL ERROR] {write_res.message}"
@@ -1429,6 +1562,8 @@ class CodeAgent:
                     return f"[TOOL ERROR] In PLAN mode, you may only modify the designated plan file: {plan_file}"
 
             old = call.get("old") or ""
+            if not old:
+                return "[TOOL ERROR] You must provide an <old> tag specifying the text to replace."
             new = call.get("new") or ""
             patch_res = patch_file(path, old, new)
             if not patch_res.ok:
@@ -2086,9 +2221,16 @@ class CodeAgent:
 
         text_parts = []
         for m in dropped:
-            text_parts.append(
-                f"{m.get('role', 'unknown').upper()}:\n{m.get('content', '')}\n\n"
-            )
+            role = m.get("role", "unknown").upper()
+            content = m.get("content") or ""
+            tool_calls = m.get("tool_calls")
+            if tool_calls and not content:
+                try:
+                    tc_str = json.dumps(tool_calls)
+                except (TypeError, ValueError):
+                    tc_str = str(tool_calls)
+                content = f"[tool_calls: {tc_str[:500]}]"
+            text_parts.append(f"{role}:\n{content}\n\n")
         text = "".join(text_parts)
 
         if len(text) > 60000:
@@ -2108,40 +2250,299 @@ class CodeAgent:
         except Exception as e:
             return f"(Summary failed: {e})"
 
+    def _prune_context(self, msgs: list[dict]) -> list[dict]:
+        """Prune oldest atomic message groups when context exceeds threshold."""
+        total_chars = sum(_msg_char_len(m) for m in msgs)
+        if total_chars <= 120000:  # Roughly 30k tokens
+            return msgs
+
+        groups = []
+        i = 0
+        while i < len(msgs):
+            role = msgs[i].get("role")
+            if role == "system":
+                i += 1
+                continue
+            group = [i]
+            j = i + 1
+            if role == "assistant" and msgs[i].get("tool_calls"):
+                while j < len(msgs) and msgs[j].get("role") == "tool":
+                    group.append(j)
+                    j += 1
+            groups.append(group)
+            i = j
+
+        dropped: list[dict] = []
+        for group in groups:
+            if total_chars <= 80000 or len(msgs) - len(dropped) <= 3:
+                break
+            for idx in group:
+                dropped.append(msgs[idx])
+                total_chars -= _msg_char_len(msgs[idx])
+
+        drop_set = {id(m) for m in dropped}
+        msgs = [m for m in msgs if id(m) not in drop_set]
+
+        if dropped:
+            self.on_text(
+                "\n\n[System] Context limit reached. Summarizing older interactions...\n"
+            )
+            summary = self._summarize_dropped(dropped)
+            insert_idx = 1 if msgs and msgs[0].get("role") == "system" else 0
+            msgs.insert(
+                insert_idx,
+                {
+                    "role": "system",
+                    "content": f"[PREVIOUS CONTEXT SUMMARY]\n{summary}",
+                },
+            )
+        return msgs
+
+    def _run_tool_step(
+        self,
+        call: dict,
+        call_history: list[tuple[str, str]],
+        msgs: list[dict],
+    ) -> tuple[str, bool]:
+        """Execute one tool call with tracing, loop detection, and sanitization.
+
+        Returns `(safe_result, is_done)`.
+        """
+        from dct.core.theme import con, C, get_funny_exec_msg
+
+        tool_name = call["tool"]
+        write_trace_entry(
+            self.session,
+            "tool_call",
+            {
+                "tool": tool_name,
+                "arguments": {
+                    k: v for k, v in call.items() if k != "raw_text"
+                },
+            },
+        )
+        if self.on_tool:
+            self.on_tool(tool_name, str(call))
+
+        exec_status = con.status(
+            f"[{C['yellow']}]{get_funny_exec_msg(tool_name)}[/{C['yellow']}]",
+            spinner="bouncingBar",
+        )
+        exec_status.start()
+        try:
+            call_sig = (
+                tool_name,
+                str(
+                    sorted(
+                        (k, str(v))
+                        for k, v in call.items()
+                        if k != "raw_text"
+                    )
+                ),
+            )
+            call_history.append(call_sig)
+            from dct.agent.tool_schemas import validate_tool_args
+
+            val_err = validate_tool_args(tool_name, call)
+            if val_err:
+                result = val_err
+            else:
+                result = self._execute_tool(call)
+
+            loop_warning = _detect_loop(call_history, tool_name)
+            if loop_warning:
+                result = f"{loop_warning}\n\n{result}"
+
+            if call.get("is_fuzzy"):
+                result = (
+                    "[WARNING] Your tool call syntax was malformed or missing "
+                    "XML tags (e.g., using [TOOL] or missing </tool>). The "
+                    "system salvaged it fuzzily, but you MUST use proper "
+                    "<tool>name</tool> tags next time.\n\n"
+                    + result
+                )
+
+            # Sync system prompt in case a tool (like skill_load) mutated it
+            if (
+                msgs
+                and msgs[0].get("role") == "system"
+                and self.session.system_prompt
+            ):
+                msgs[0]["content"] = self.session.system_prompt
+        finally:
+            exec_status.stop()
+
+        write_trace_entry(
+            self.session,
+            "tool_result",
+            {"tool": tool_name, "result": result},
+        )
+        if self.on_result:
+            self.on_result(tool_name, result)
+
+        if result == "__DONE__":
+            return "", True
+
+        bounded_result = _truncate_tool_result(result)
+        return _sanitize_tool_result(bounded_result), False
+
     def _get_native_tools(self) -> list[dict] | None:
         from dct.core.config import Config
+        from dct.agent.tool_schemas import get_native_tool_schemas
 
         if not Config().get("use_native_tools", True):
             return None
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "dct_tool",
-                    "description": "Execute a DCT Agent tool. Check the AVAILABLE TOOLS list in system prompt for valid names and parameters.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "tool_name": {
-                                "type": "string",
-                                "description": "Name of the tool (e.g. run_shell, read_file, DONE)",
-                            },
-                            "kwargs": {
-                                "type": "object",
-                                "description": "Key-value arguments mapping directly to the XML tags described in the prompt. Do not use XML in strings.",
-                            },
-                        },
-                        "required": ["tool_name", "kwargs"],
-                    },
+        return get_native_tool_schemas()
+
+    def _parse_native_tool_call(self, tc: dict) -> tuple[str | None, dict | None, str | None]:
+        """Parse one OpenAI-style tool call into `(tc_id, call_dict, error_msg)`."""
+        tc_id = tc.get("id")
+        func = tc.get("function", {})
+        name = func.get("name")
+        args_raw = func.get("arguments", {})
+        try:
+            if isinstance(args_raw, dict):
+                args = args_raw
+            elif isinstance(args_raw, str) and args_raw.strip():
+                args = json.loads(args_raw)
+            else:
+                args = {}
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            return (
+                tc_id,
+                None,
+                f"[TOOL ERROR] Invalid JSON arguments for tool '{name}': {e}. Retry with valid JSON.",
+            )
+
+        if not isinstance(args, dict):
+            args = {}
+
+        if name == "dct_tool":
+            tool_name = args.get("tool_name", "")
+            kwargs = args.get("kwargs", {})
+            if isinstance(kwargs, str) and kwargs.strip():
+                try:
+                    kwargs = json.loads(kwargs)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    kwargs = {}
+            if not isinstance(kwargs, dict):
+                kwargs = {}
+            return tc_id, {"tool": tool_name, "raw_text": "", **kwargs}, None
+        return tc_id, {"tool": name, "raw_text": "", **args}, None
+
+    def _run_native_tool_batch(
+        self,
+        native_tool_calls: list[dict],
+        call_history: list[tuple[str, str]],
+        msgs: list[dict],
+    ) -> bool:
+        """Execute a batch of native tool calls (parallel if all are read-only).
+
+        Returns `True` if `DONE` was signaled.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from dct.agent.tool_schemas import READ_ONLY_TOOLS, validate_tool_args
+        from dct.core.theme import con, C
+
+        parsed = [self._parse_native_tool_call(tc) for tc in native_tool_calls]
+        all_valid_calls = [c for _, c, err in parsed if c is not None and err is None]
+        can_parallel = (
+            len(parsed) > 1
+            and len(all_valid_calls) == len(parsed)
+            and all(c["tool"] in READ_ONLY_TOOLS for c in all_valid_calls)
+        )
+
+        if not can_parallel:
+            for tc_id, call, err in parsed:
+                if err is not None or call is None:
+                    msgs.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": err or "[TOOL ERROR] Empty tool call.",
+                        }
+                    )
+                    continue
+                if call["tool"] == "DONE":
+                    return True
+                safe_result, is_done = self._run_tool_step(call, call_history, msgs)
+                if is_done:
+                    return True
+                msgs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": f"[TOOL RESULT: {call['tool']}]\n{safe_result}",
+                    }
+                )
+            return False
+
+        # Parallel read-only execution (pi-style batching)
+        for _, call, _ in parsed:
+            tool_name = call["tool"]
+            write_trace_entry(
+                self.session,
+                "tool_call",
+                {
+                    "tool": tool_name,
+                    "arguments": {k: v for k, v in call.items() if k != "raw_text"},
                 },
-            }
-        ]
+            )
+            if self.on_tool:
+                self.on_tool(tool_name, str(call))
+
+        def _exec_one(call: dict) -> str:
+            val_err = validate_tool_args(call["tool"], call)
+            if val_err:
+                return val_err
+            return self._execute_tool(call)
+
+        status = con.status(
+            f"[{C['yellow']}]Running {len(parsed)} read-only tools in parallel...[/{C['yellow']}]",
+            spinner="bouncingBar",
+        )
+        status.start()
+        try:
+            with ThreadPoolExecutor(max_workers=min(8, len(parsed))) as pool:
+                raw_results = list(pool.map(_exec_one, [c for _, c, _ in parsed]))
+        finally:
+            status.stop()
+
+        for (tc_id, call, _), result in zip(parsed, raw_results):
+            tool_name = call["tool"]
+            call_sig = (
+                tool_name,
+                str(sorted((k, str(v)) for k, v in call.items() if k != "raw_text")),
+            )
+            call_history.append(call_sig)
+            loop_warning = _detect_loop(call_history, tool_name)
+            if loop_warning:
+                result = f"{loop_warning}\n\n{result}"
+            write_trace_entry(
+                self.session,
+                "tool_result",
+                {"tool": tool_name, "result": result},
+            )
+            if self.on_result:
+                self.on_result(tool_name, result)
+            bounded = _truncate_tool_result(result)
+            safe_result = _sanitize_tool_result(bounded)
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": f"[TOOL RESULT: {tool_name}]\n{safe_result}",
+                }
+            )
+        return False
 
     def run(self, messages: list[dict]) -> str:
         """
         Run agentic loop. `messages` should already include system prompt + user message.
         Returns final accumulated text.
         """
+        from dct.core.theme import con, C, get_funny_thinking_msg
+
         write_trace_entry(
             self.session, "agent_run_start", {"messages_count": len(messages)}
         )
@@ -2150,116 +2551,17 @@ class CodeAgent:
         call_history: list[tuple[str, str]] = []
 
         for turn in range(self.max_turns):
-            # ── CONTEXT PRUNING (Sliding Window) ──
-            # Prevent context window exhaustion during long agentic loops.
-            # Messages are grouped into atomic units so an assistant message
-            # carrying tool_calls is never separated from its role="tool"
-            # responses (OpenAI-compatible providers reject orphaned halves).
-            total_chars = sum(len(m.get("content") or "") for m in msgs)
-            if total_chars > 120000:  # Roughly 30k tokens
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                break
 
-                def _group_bounds():
-                    """Group message indices into atomic exchange units."""
-                    groups = []
-                    i = 0
-                    while i < len(msgs):
-                        role = msgs[i].get("role")
-                        if role == "system":
-                            i += 1
-                            continue
-                        group = [i]
-                        j = i + 1
-                        if role == "assistant" and msgs[i].get("tool_calls"):
-                            while j < len(msgs) and msgs[j].get("role") == "tool":
-                                group.append(j)
-                                j += 1
-                        groups.append(group)
-                        i = j
-                    return groups
+            if self.get_steering_messages is not None:
+                steering = self.get_steering_messages() or []
+                for sm in steering:
+                    msgs.append(sm)
 
-                dropped: list[dict] = []
-                for group in _group_bounds():
-                    if total_chars <= 80000 or len(msgs) - len(dropped) <= 3:
-                        break
-                    for i in group:
-                        dropped.append(msgs[i])
-                        total_chars -= len(msgs[i].get("content") or "")
-
-                # Remove dropped messages (iterate in reverse to preserve indices)
-                drop_set = set(id(m) for m in dropped)
-                msgs = [m for m in msgs if id(m) not in drop_set]
-
-                if dropped:
-                    self.on_text(
-                        "\n\n[System] Context limit reached. Summarizing older interactions...\n"
-                    )
-                    summary = self._summarize_dropped(dropped)
-                    insert_idx = 1 if msgs and msgs[0].get("role") == "system" else 0
-                    msgs.insert(
-                        insert_idx,
-                        {
-                            "role": "system",
-                            "content": f"[PREVIOUS CONTEXT SUMMARY]\n{summary}",
-                        },
-                    )
-
-            from dct.core.theme import (
-                con,
-                C,
-                get_funny_thinking_msg,
-                get_funny_exec_msg,
-            )
-
-            class FunctionCallsFilter:
-                def __init__(self, callback):
-                    self.callback = callback
-                    self.buffer = ""
-                    self.in_block = False
-                    self.start_tag = "<function_calls>"
-                    self.end_tag = "</function_calls>"
-
-                def push(self, text: str):
-                    self.buffer += text
-                    while self.buffer:
-                        if not self.in_block:
-                            idx = self.buffer.find(self.start_tag)
-                            if idx == -1:
-                                for i in range(1, len(self.start_tag)):
-                                    if self.buffer.endswith(
-                                        self.start_tag[:i]
-                                    ) and self.start_tag.startswith(self.buffer[-i:]):
-                                        safe_len = len(self.buffer) - i
-                                        if safe_len > 0:
-                                            self.callback(self.buffer[:safe_len])
-                                            self.buffer = self.buffer[safe_len:]
-                                        return
-                                self.callback(self.buffer)
-                                self.buffer = ""
-                            else:
-                                self.callback(self.buffer[:idx])
-                                self.buffer = self.buffer[idx + len(self.start_tag) :]
-                                self.in_block = True
-                        else:
-                            idx = self.buffer.find(self.end_tag)
-                            if idx == -1:
-                                for i in range(1, len(self.end_tag)):
-                                    if self.buffer.endswith(
-                                        self.end_tag[:i]
-                                    ) and self.end_tag.startswith(self.buffer[-i:]):
-                                        self.buffer = self.buffer[-i:]
-                                        return
-                                self.buffer = ""
-                            else:
-                                self.buffer = self.buffer[idx + len(self.end_tag) :]
-                                self.in_block = False
-
-                def flush(self):
-                    if self.buffer and not self.in_block:
-                        self.callback(self.buffer)
-                        self.buffer = ""
+            msgs = self._prune_context(msgs)
 
             ui_filter = FunctionCallsFilter(self.on_text)
-
             response_text_parts = []
             native_tool_calls = []
             status = con.status(
@@ -2306,197 +2608,27 @@ class CodeAgent:
             )
 
             if native_tool_calls:
-                # Handle native function calling sequentially
-                for tc in native_tool_calls:
-                    tc_id = tc.get("id")
-                    func = tc.get("function", {})
-                    name = func.get("name")
-                    try:
-                        import json
-
-                        args_raw = func.get("arguments", {})
-                        if isinstance(args_raw, dict):
-                            args = args_raw
-                        elif isinstance(args_raw, str) and args_raw.strip():
-                            args = json.loads(args_raw)
-                        else:
-                            args = {}
-                    except BaseException:
-                        args = {}
-
-                    if name == "dct_tool":
-                        tool_name = args.get("tool_name", "")
-                        kwargs = args.get("kwargs", {})
-                        call = {"tool": tool_name, "raw_text": "", **kwargs}
-                    else:
-                        call = {"tool": name, "raw_text": "", **args}
-
-                    if call["tool"] == "DONE":
-                        return final_text
-
-                    tool_name = call["tool"]
-                    write_trace_entry(
-                        self.session,
-                        "tool_call",
-                        {
-                            "tool": tool_name,
-                            "arguments": {
-                                k: v for k, v in call.items() if k != "raw_text"
-                            },
-                        },
-                    )
-                    if self.on_tool:
-                        self.on_tool(tool_name, str(call))
-
-                    exec_status = con.status(
-                        f"[{C['yellow']}]{get_funny_exec_msg(tool_name)}[/{C['yellow']}]",
-                        spinner="bouncingBar",
-                    )
-                    exec_status.start()
-                    try:
-                        call_sig = (
-                            tool_name,
-                            str(
-                                sorted(
-                                    (k, str(v))
-                                    for k, v in call.items()
-                                    if k != "raw_text"
-                                )
-                            ),
-                        )
-                        call_history.append(call_sig)
-                        result = self._execute_tool(call)
-                        if (
-                            len(call_history) >= 3
-                            and call_history[-1]
-                            == call_history[-2]
-                            == call_history[-3]
-                        ):
-                            result = (
-                                "[AGENT INTERVENTION: REPETITIVE LOOP DETECTED] You have executed the exact same "
-                                f"call for tool '{tool_name}' 3 times in a row without progress. "
-                                "Please analyze previous errors, change your parameters/strategy, or ask the user for guidance.\n\n"
-                                + result
-                            )
-                        if (
-                            msgs
-                            and msgs[0].get("role") == "system"
-                            and self.session.system_prompt
-                        ):
-                            msgs[0]["content"] = self.session.system_prompt
-                    finally:
-                        exec_status.stop()
-
-                    write_trace_entry(
-                        self.session,
-                        "tool_result",
-                        {"tool": tool_name, "result": result},
-                    )
-                    if self.on_result:
-                        self.on_result(tool_name, result)
-
-                    if result == "__DONE__":
-                        return final_text
-
-                    safe_result = _sanitize_tool_result(result)
-                    msgs.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc_id,
-                            "content": f"[TOOL RESULT: {tool_name}]\n{safe_result}",
-                        }
-                    )
-
-                # Continue the multi-turn conversation with the tool responses appended
+                if self._run_native_tool_batch(native_tool_calls, call_history, msgs):
+                    return final_text
                 continue
 
             if not _has_tool_call(response_text):
                 break
 
             call = _parse_tool_call(response_text)
-            if not call:
+            if not call or call["tool"] == "DONE":
                 break
 
-            if call["tool"] == "DONE":
+            safe_result, is_done = self._run_tool_step(
+                call, call_history, msgs
+            )
+            if is_done:
                 break
 
-            tool_name = call["tool"]
-            write_trace_entry(
-                self.session,
-                "tool_call",
-                {
-                    "tool": tool_name,
-                    "arguments": {k: v for k, v in call.items() if k != "raw_text"},
-                },
-            )
-            if self.on_tool:
-                self.on_tool(tool_name, str(call))
-
-            exec_status = con.status(
-                f"[{C['yellow']}]{get_funny_exec_msg(tool_name)}[/{C['yellow']}]",
-                spinner="bouncingBar",
-            )
-            exec_status.start()
-            try:
-                call_sig = (
-                    tool_name,
-                    str(
-                        sorted(
-                            (k, str(v))
-                            for k, v in call.items()
-                            if k != "raw_text"
-                        )
-                    ),
-                )
-                call_history.append(call_sig)
-                result = self._execute_tool(call)
-                if (
-                    len(call_history) >= 3
-                    and call_history[-1]
-                    == call_history[-2]
-                    == call_history[-3]
-                ):
-                    result = (
-                        "[AGENT INTERVENTION: REPETITIVE LOOP DETECTED] You have executed the exact same "
-                        f"call for tool '{tool_name}' 3 times in a row without progress. "
-                        "Please analyze previous errors, change your parameters/strategy, or ask the user for guidance.\n\n"
-                        + result
-                    )
-                if call.get("is_fuzzy"):
-                    result = (
-                        "[WARNING] Your tool call syntax was malformed or missing XML tags (e.g., using [TOOL] or missing </tool>). The system salvaged it fuzzily, but you MUST use proper <tool>name</tool> tags next time.\n\n"
-                        + result
-                    )
-
-                # Sync system prompt in case a tool (like skill_load) mutated it mid-loop
-                if (
-                    msgs
-                    and msgs[0].get("role") == "system"
-                    and self.session.system_prompt
-                ):
-                    msgs[0]["content"] = self.session.system_prompt
-            finally:
-                exec_status.stop()
-
-            write_trace_entry(
-                self.session,
-                "tool_result",
-                {"tool": tool_name, "result": result},
-            )
-            if self.on_result:
-                self.on_result(tool_name, result)
-
-            if result == "__DONE__":
-                break
-
-            # Sanitize tool result to guard against prompt injection:
-            # if the result contains XML-like <tool> tags, they could be
-            # parsed as real tool calls by the regex-based extractor.
-            safe_result = _sanitize_tool_result(result)
             msgs.append(
                 {
                     "role": "user",
-                    "content": f"[TOOL RESULT: {tool_name}]\n{safe_result}",
+                    "content": f"[TOOL RESULT: {call['tool']}]\n{safe_result}",
                 }
             )
 

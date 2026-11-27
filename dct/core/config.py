@@ -39,7 +39,7 @@ DEFAULTS = {
     "telegram_enabled": False,
     "discord_token": "",
     "discord_allowed_users": [],
-    "use_native_tools": False,
+    "use_native_tools": True,
     "verbose": False,
     "web_auth_token": "",
 }
