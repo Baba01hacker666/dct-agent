@@ -77,6 +77,10 @@ HELP_SECTIONS = {
       identify mistakes/successes, and save workflows to memory
       for recursive self-improvement.[/{C["dim"]}]
 
+  [{C["fg"]}]/sim [show|prompt|transfer <file> [condition]|clear][/{C["fg"]}]
+      [{C["dim"]}]Inspect or transfer Self-Improvement Memory (SIM) entries
+      for Continual Recursive Self-Improvement (CRSI).[/{C["dim"]}]
+
   [{C["fg"]}]/history[/{C["fg"]}]
       [{C["dim"]}]Show turn count and token estimate.[/{C["dim"]}]
 

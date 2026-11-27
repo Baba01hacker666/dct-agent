@@ -809,6 +809,11 @@ class Shell:
             "/status": "Show active server, model, session stats",
             "/clear": "Clear conversation history",
             "/learn": "Trigger autonomous reflection",
+            "/sim": "Inspect or manage Self-Improvement Memory (SIM)",
+            "/sim run": "Run AI-driven CRSI harness optimization loop",
+            "/sim prompt": "Preview SIM prompt block for Proposer/Selector",
+            "/sim transfer": "Export/transfer SIM to a target CRSI run",
+            "/sim clear": "Clear Self-Improvement Memory",
             "/history": "Show turn count and token estimate",
             "/system": "Set a system prompt",
             "/prompts": "List built-in system prompt presets",
@@ -1490,6 +1495,11 @@ class Shell:
                     err("no active server to run reflection")
                     continue
                 self._trigger_learn()
+                continue
+
+            # ── sim (Self-Improvement Memory) ────────────────────────────
+            elif lo == "/sim" or lo.startswith("/sim "):
+                self._handle_sim_cmd(raw[4:].strip())
                 continue
 
             # ── history ──────────────────────────────────────────────────
@@ -2782,6 +2792,153 @@ class Shell:
         except Exception as e:
             con.print()
             err(str(e))
+
+    def _handle_sim_cmd(self, args_str: str):
+        """Handle /sim subcommands for Self-Improvement Memory (SIM)."""
+        from rich.table import Table
+        from dct.core.sim import get_sim_store, TRANSFER_CONDITIONS
+        from dct.core.theme import con, C
+
+        store = get_sim_store()
+        parts = args_str.split()
+        sub = parts[0].lower() if parts else "show"
+
+        if sub == "show":
+            if not store.problems:
+                info("Self-Improvement Memory is empty")
+                return
+            tbl = Table(title="Self-Improvement Memory (SIM)", show_lines=True)
+            tbl.add_column("ID", style=C["accent"], no_wrap=True)
+            tbl.add_column("Root Cause", style=C["fg"])
+            tbl.add_column("Opened", justify="right", style=C["dim"])
+            tbl.add_column("Attempts", justify="right")
+            tbl.add_column("Latest Outcome", style=C["dim"])
+            for p in store.problems:
+                latest = (
+                    f"r{p.attempts[-1].round}: {p.attempts[-1].passed}/{p.attempts[-1].total} "
+                    f"({'accepted' if p.attempts[-1].accepted else 'rejected'})"
+                    if p.attempts
+                    else "-"
+                )
+                tbl.add_row(
+                    p.id,
+                    p.name,
+                    str(p.opened_round),
+                    str(len(p.attempts)),
+                    latest,
+                )
+            con.print(tbl)
+            if store.aliases:
+                hint(
+                    "aliases: "
+                    + ", ".join(f"{k}->{v}" for k, v in sorted(store.aliases.items()))
+                )
+            return
+
+        if sub == "prompt":
+            con.print(store.format_for_prompt())
+            return
+
+        if sub == "run":
+            if not self.active or not self.model:
+                err("no active server/model for CRSI optimization")
+                return
+            import os
+            import shlex
+            from dct.agent.crsi import (
+                CRSIEngine,
+                HarnessState,
+                LLMProposer,
+                LLMSelector,
+                WorkspaceHarnessEvaluator,
+                make_dct_llm_fn,
+            )
+
+            tokens = shlex.split(args_str)[1:]
+            rounds = 3
+            file_list: list[str] = []
+            cmd_parts: list[str] = []
+            i = 0
+            while i < len(tokens):
+                if tokens[i] == "--rounds" and i + 1 < len(tokens):
+                    rounds = max(1, int(tokens[i + 1]))
+                    i += 2
+                elif tokens[i] == "--files" and i + 1 < len(tokens):
+                    file_list = [
+                        f.strip() for f in tokens[i + 1].split(",") if f.strip()
+                    ]
+                    i += 2
+                else:
+                    cmd_parts.append(tokens[i])
+                    i += 1
+            eval_cmd = " ".join(cmd_parts).strip()
+            if not eval_cmd or not file_list:
+                warn(
+                    "usage: /sim run --files f1,f2 [--rounds N] <eval_command>"
+                )
+                return
+            harness_files: dict[str, str] = {}
+            for fp in file_list:
+                if os.path.exists(fp):
+                    with open(fp, "r", encoding="utf-8") as fh:
+                        harness_files[fp] = fh.read()
+            if not harness_files:
+                err("none of the specified --files exist")
+                return
+
+            llm_fn = make_dct_llm_fn(self.active, self.model)
+            engine = CRSIEngine(
+                evaluator=WorkspaceHarnessEvaluator(eval_cmd),
+                proposer=LLMProposer(llm_fn),
+                selector=LLMSelector(llm_fn),
+                domain="workspace",
+                benchmark=eval_cmd,
+                policy=self.model,
+            )
+            res = engine.run(
+                HarnessState(files=harness_files), sim=store, rounds=rounds
+            )
+            for fp, content in res.final_harness.files.items():
+                parent = os.path.dirname(fp)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(fp, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            ok(
+                f"CRSI complete: {res.initial_feedback.passed_count}/"
+                f"{res.initial_feedback.total_count} -> "
+                f"{res.final_feedback.passed_count}/"
+                f"{res.final_feedback.total_count}"
+            )
+            return
+
+        if sub == "clear":
+            store.clear()
+            ok("Self-Improvement Memory cleared")
+            return
+
+        if sub == "transfer":
+            if len(parts) < 2:
+                warn(
+                    f"usage: /sim transfer <out.json> [{'|'.join(TRANSFER_CONDITIONS)}]"
+                )
+                return
+            out_path = parts[1]
+            condition = parts[2] if len(parts) > 2 else "full_sim"
+            if condition not in TRANSFER_CONDITIONS:
+                warn(f"invalid condition: {condition} (use {', '.join(TRANSFER_CONDITIONS)})")
+                return
+            store.transfer(
+                source_run="dct",
+                target_run=out_path,
+                source_domain="default",
+                condition=condition,
+                path=out_path,
+            )
+            ok(f"transferred SIM ({condition}) to {out_path}")
+            return
+
+        warn("usage: /sim [show|prompt|transfer <file> [condition]|clear]")
 
     def _trigger_learn(self):
         """Run autonomous reflection and recursive learning."""
